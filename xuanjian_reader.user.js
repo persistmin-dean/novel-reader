@@ -2,317 +2,504 @@
 // ==UserScript==
 // @name         玄鉴仙族·纯正文阅读器
 // @namespace    local.kenshuzw.reader
-// @version      2.0.0
-// @description  自动提取小说正文，纯净阅读和悬浮翻页
+// @version      3.0.0
+// @description  纯正文阅读、广告区域过滤、无整页闪屏翻页
 // @match        https://m.kenshuzw.la/xiaoshuo/259054/*
 // @match        http://m.kenshuzw.la/xiaoshuo/259054/*
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        none
 // ==/UserScript==
 
 (() => {
   'use strict';
 
-  if (window.top !== window || document.getElementById('xj-reader-root')) return;
+  if (window.top !== window) return;
 
-  const EXCLUDE = /上一章|下一章|下一页|上一页|章节目录|加入书签|最新网址|本周热推|正在手打|请稍等|刷新页面|本站所有小说|首页|排行|搜书|书架|广告|下载APP/;
+  const ROOT_ID = 'xj-reader-root';
+  if (document.getElementById(ROOT_ID)) return;
+
+  // 尽早隐藏原网页，减少原始页面闪现
+  const earlyStyle = document.createElement('style');
+  earlyStyle.textContent = `
+    html.xj-reader-loading body {
+      visibility: hidden !important;
+    }
+    html.xj-reader-loading {
+      background: #f3ead7 !important;
+    }
+  `;
+
+  (document.documentElement || document).appendChild(earlyStyle);
+  document.documentElement.classList.add('xj-reader-loading');
+
+  const EXCLUDE =
+    /上一章|下一章|下一页|上一页|章节目录|加入书签|最新网址|本周热推|正在手打|请稍等|刷新页面|本站所有小说|首页|排行|搜书|书架|广告|下载APP/;
 
   const BAD_SELECTOR = [
     'script', 'style', 'noscript', 'iframe',
     'header', 'footer', 'nav', 'form',
-    '[class*="ad"]', '[id*="ad"]',
-    '[class*="nav"]', '[class*="footer"]',
-    '[class*="header"]', '[class*="comment"]'
+    '[class*="advert"]', '[id*="advert"]',
+    '[class*="banner"]', '[id*="banner"]',
+    '[class*="recommend"]', '[id*="recommend"]',
+    '[class*="comment"]',
+    '[class*="header"]', '[class*="footer"]',
+    '[class*="navbar"]'
   ].join(',');
 
-  function cleanText(s) {
-    return (s || '').replace(/\u00a0/g, ' ')
+  const clean = s =>
+    (s || '')
+      .replace(/\u00a0/g, ' ')
       .replace(/[ \t]+/g, ' ')
       .trim();
-  }
 
-  function visible(el) {
-    if (!el || !el.getBoundingClientRect) return false;
-    const r = el.getBoundingClientRect();
-    const cs = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 &&
-      cs.display !== 'none' && cs.visibility !== 'hidden';
-  }
+  function score(el) {
+    if (!el || !el.getBoundingClientRect) return -1;
 
-  function scoreElement(el) {
-    if (!visible(el)) return -1;
-    const text = cleanText(el.innerText || el.textContent);
-    if (text.length < 100) return -1;
+    const text = clean(el.innerText || el.textContent);
+
+    if (text.length < 80) return -1;
 
     const links = [...el.querySelectorAll('a')];
-    const linkText = links.reduce((n, a) => n + cleanText(a.innerText).length, 0);
-    const linkRatio = linkText / Math.max(text.length, 1);
 
-    const paragraphs = el.querySelectorAll('p, br').length;
-    const lines = (el.innerText || '').split(/\n+/).filter(x => cleanText(x)).length;
+    const linkChars = links.reduce(
+      (n, a) => n + clean(a.innerText || a.textContent).length,
+      0
+    );
 
-    if (linkRatio > 0.45) return -1;
-    if (EXCLUDE.test(text.slice(0, 100))) return -1;
+    if (linkChars / Math.max(text.length, 1) > 0.4) {
+      return -1;
+    }
 
-    let score = Math.min(text.length, 15000);
-    score += paragraphs * 35;
-    score += lines * 12;
-    score -= linkText * 2;
+    const idClass =
+      (String(el.id || '') + ' ' +
+       String(el.className || '')).toLowerCase();
 
-    const idClass = (el.id + ' ' + el.className).toString().toLowerCase();
-    if (/content|chapter|read|text|book|novel/.test(idClass)) score += 2500;
-    if (/ad|nav|footer|header|comment|recommend/.test(idClass)) score -= 5000;
+    let value = Math.min(text.length, 20000);
 
-    return score;
+    value += el.querySelectorAll('p,br').length * 30;
+
+    value +=
+      (el.innerText || '')
+        .split(/\n+/)
+        .filter(x => clean(x)).length * 10;
+
+    value -= linkChars * 2;
+
+    if (/content|chapter|read|text|book|novel|article/.test(idClass)) {
+      value += 3000;
+    }
+
+    if (/advert|banner|nav|footer|header|comment|recommend|menu/.test(idClass)) {
+      value -= 8000;
+    }
+
+    if (EXCLUDE.test(text.slice(0, 120))) {
+      value -= 3000;
+    }
+
+    return value;
   }
 
-  function findContent() {
+  function findContent(doc) {
     const selectors = [
-      '#content', '#chaptercontent', '#chapter-content',
-      '.content', '.read-content', '.chapter-content',
-      '.book-content', '.txt', '.readTxt', 'article',
-      'main', '.novel-content'
+      '#content',
+      '#chaptercontent',
+      '#chapter-content',
+      '#booktext',
+      '.content',
+      '.read-content',
+      '.chapter-content',
+      '.book-content',
+      '.txt',
+      '.readTxt',
+      '.read-content-wrap',
+      'article',
+      'main'
     ];
 
-    let candidates = [];
+    const all = [];
+
     selectors.forEach(sel => {
-      document.querySelectorAll(sel).forEach(el => candidates.push(el));
+      doc.querySelectorAll(sel).forEach(el => all.push(el));
     });
 
-    document.querySelectorAll('div, section').forEach(el => {
-      if (el.querySelectorAll('div, section').length < 35) {
-        candidates.push(el);
+    doc.querySelectorAll('div,section').forEach(el => {
+      if (el.querySelectorAll('div,section').length < 45) {
+        all.push(el);
       }
     });
 
-    candidates = [...new Set(candidates)];
-    candidates.sort((a, b) => scoreElement(b) - scoreElement(a));
+    const candidates = [...new Set(all)]
+      .sort((a, b) => score(b) - score(a));
 
-    return candidates[0] && scoreElement(candidates[0]) > 0
-      ? candidates[0] : document.body;
+    return candidates.length && score(candidates[0]) > 0
+      ? candidates[0]
+      : doc.body;
   }
 
-  function extractText(el) {
-    const clone = el.cloneNode(true);
+  function extractLines(doc) {
+    const source = findContent(doc);
+    const clone = source.cloneNode(true);
 
     clone.querySelectorAll(BAD_SELECTOR).forEach(n => n.remove());
 
-    clone.querySelectorAll('a, button').forEach(n => {
-      const t = cleanText(n.innerText || n.textContent);
-      if (!t || EXCLUDE.test(t)) n.remove();
+    clone.querySelectorAll('a,button').forEach(n => {
+      const t = clean(n.innerText || n.textContent);
+
+      if (!t || EXCLUDE.test(t)) {
+        n.remove();
+      }
     });
 
     clone.querySelectorAll('*').forEach(n => {
-      const t = cleanText(n.innerText || n.textContent);
-      if (EXCLUDE.test(t) && t.length < 300) n.remove();
+      const t = clean(n.innerText || n.textContent);
+
+      if (t && t.length < 260 && EXCLUDE.test(t)) {
+        n.remove();
+      }
     });
 
-    let raw = clone.innerText || clone.textContent || '';
-    raw = raw.replace(/\r/g, '\n')
+    const raw = (clone.innerText || clone.textContent || '')
+      .replace(/\r/g, '\n')
       .replace(/\u00a0/g, ' ')
       .replace(/[ \t]+\n/g, '\n')
-      .replace(/\n[ \t]+/g, '\n')
-      .replace(/\n{3,}/g, '\n\n');
+      .replace(/\n[ \t]+/g, '\n');
 
-    return raw.split(/\n+/)
-      .map(cleanText)
-      .filter(line => line.length > 0 && !EXCLUDE.test(line));
+    return raw
+      .split(/\n+/)
+      .map(clean)
+      .filter(line =>
+        line &&
+        !EXCLUDE.test(line) &&
+        line.length < 1200
+      );
   }
 
-  function findNextLink() {
-    const links = [...document.querySelectorAll('a[href]')];
-    const usable = links.map(a => ({
-      a,
-      t: cleanText(a.innerText || a.textContent).replace(/\s/g, '')
-    })).filter(x => x.t && !x.a.closest('#xj-reader-root'));
+  function findNext(doc) {
+    const links = [...doc.querySelectorAll('a[href]')]
+      .map(a => ({
+        a,
+        t: clean(a.innerText || a.textContent)
+          .replace(/\s/g, '')
+      }))
+      .filter(x => x.t);
 
-    // 优先下一页，当前章节没有下一页时再找下一章
-    return usable.find(x => x.t === '下一页' ||
-      x.t.includes('下一页继续阅读'))?.a ||
-      usable.find(x => x.t === '下一节' ||
-      x.t.includes('下一节'))?.a ||
-      usable.find(x => x.t.includes('下一章'))?.a ||
-      null;
+    const priorities = [
+      x => x.t === '下一页' ||
+           x.t.includes('下一页继续阅读'),
+
+      x => x.t.includes('下一节'),
+
+      x => x.t.includes('下一章')
+    ];
+
+    for (const test of priorities) {
+      const hit = links.find(test);
+
+      if (hit) {
+        return {
+          url: hit.a.href,
+          label: hit.t
+        };
+      }
+    }
+
+    return null;
   }
 
-  const root = document.createElement('main');
-  root.id = 'xj-reader-root';
+  function makeParagraphs(lines) {
+    const frag = document.createDocumentFragment();
 
-  const article = document.createElement('article');
-  article.id = 'xj-reader-article';
+    lines.forEach(line => {
+      const p = document.createElement('p');
+      p.textContent = line;
+      frag.appendChild(p);
+    });
 
-  const toolbar = document.createElement('div');
-  toolbar.id = 'xj-reader-toolbar';
-
-  const css = document.createElement('style');
-  css.textContent = `
-    html, body {
-      background: #f3ead7 !important;
-      margin: 0 !important;
-      padding: 0 !important;
-    }
-
-    body {
-      color: #332b22 !important;
-    }
-
-    #xj-reader-root {
-      display: block !important;
-      background: #f3ead7 !important;
-      color: #332b22 !important;
-      min-height: 100vh !important;
-      padding: 24px 20px 110px !important;
-      box-sizing: border-box !important;
-      font-family: -apple-system, BlinkMacSystemFont,
-        "PingFang SC", sans-serif !important;
-    }
-
-    #xj-reader-article {
-      font-size: var(--xj-font-size, 20px) !important;
-      line-height: 1.9 !important;
-      color: #332b22 !important;
-      overflow-wrap: anywhere !important;
-      word-break: break-word !important;
-    }
-
-    #xj-reader-article p {
-      margin: 0 0 1em !important;
-      padding: 0 !important;
-      font: inherit !important;
-      line-height: inherit !important;
-      color: inherit !important;
-      text-indent: 2em !important;
-    }
-
-    #xj-reader-article .xj-line {
-      margin: 0 0 1em !important;
-      text-indent: 2em !important;
-    }
-
-    #xj-reader-toolbar {
-      position: fixed !important;
-      right: 12px !important;
-      bottom: calc(18px + env(safe-area-inset-bottom)) !important;
-      z-index: 2147483647 !important;
-      display: flex !important;
-      align-items: center !important;
-      gap: 8px !important;
-      padding: 7px !important;
-      border: 1px solid rgba(95,72,43,.22) !important;
-      border-radius: 999px !important;
-      background: rgba(255,250,239,.97) !important;
-      box-shadow: 0 3px 16px rgba(48,35,20,.2) !important;
-      box-sizing: border-box !important;
-    }
-
-    #xj-reader-toolbar button {
-      appearance: none !important;
-      -webkit-appearance: none !important;
-      display: inline-flex !important;
-      justify-content: center !important;
-      align-items: center !important;
-      box-sizing: border-box !important;
-      height: 44px !important;
-      min-width: 48px !important;
-      padding: 0 14px !important;
-      margin: 0 !important;
-      border: 0 !important;
-      border-radius: 999px !important;
-      background: #d9c7a8 !important;
-      color: #493824 !important;
-      font-family: -apple-system, sans-serif !important;
-      font-size: 16px !important;
-      font-weight: 600 !important;
-      line-height: 1 !important;
-      white-space: nowrap !important;
-    }
-
-    #xj-reader-toolbar #xj-next {
-      min-width: 120px !important;
-      background: #8b6338 !important;
-      color: #fffaf0 !important;
-    }
-
-    #xj-reader-toolbar button:disabled {
-      opacity: .5 !important;
-    }
-  `;
-
-  document.head.appendChild(css);
-
-  const source = findContent();
-  const lines = extractText(source);
-
-  if (!lines.length) {
-    alert('暂时没有识别到正文，请刷新页面后重试。');
-    return;
+    return frag;
   }
 
-  lines.forEach(line => {
-    const p = document.createElement('p');
-    p.className = 'xj-line';
-    p.textContent = line;
-    article.appendChild(p);
-  });
+  function init() {
+    if (!document.body || document.getElementById(ROOT_ID)) {
+      return false;
+    }
 
-  const minus = document.createElement('button');
-  minus.textContent = 'A−';
+    const lines = extractLines(document);
 
-  const plus = document.createElement('button');
-  plus.textContent = 'A+';
+    if (!lines.length) {
+      document.documentElement.classList.remove(
+        'xj-reader-loading'
+      );
+      return false;
+    }
 
-  const next = document.createElement('button');
-  next.id = 'xj-next';
+    const css = document.createElement('style');
 
-  let fontSize = 20;
+    css.textContent = `
+      html,body {
+        margin:0 !important;
+        padding:0 !important;
+        background:#f3ead7 !important;
+      }
 
-  function updateFont() {
-    article.style.setProperty('--xj-font-size', fontSize + 'px');
-    article.style.fontSize = fontSize + 'px';
-  }
+      body {
+        color:#332b22 !important;
+      }
 
-  minus.addEventListener('click', () => {
-    fontSize = Math.max(16, fontSize - 1);
+      #${ROOT_ID} {
+        display:block !important;
+        min-height:100vh !important;
+        box-sizing:border-box !important;
+        padding:24px 20px 110px !important;
+        background:#f3ead7 !important;
+        color:#332b22 !important;
+        font-family:-apple-system,BlinkMacSystemFont,
+          "PingFang SC",sans-serif !important;
+      }
+
+      #xj-reader-article {
+        font-size:var(--xj-font-size,20px) !important;
+        line-height:1.9 !important;
+        color:#332b22 !important;
+        overflow-wrap:anywhere !important;
+        word-break:break-word !important;
+      }
+
+      #xj-reader-article p {
+        margin:0 0 1em !important;
+        padding:0 !important;
+        text-indent:2em !important;
+        font:inherit !important;
+        line-height:inherit !important;
+        color:inherit !important;
+      }
+
+      #xj-reader-toolbar {
+        position:fixed !important;
+        right:12px !important;
+        bottom:calc(18px + env(safe-area-inset-bottom)) !important;
+        z-index:2147483647 !important;
+        display:flex !important;
+        align-items:center !important;
+        gap:8px !important;
+        padding:7px !important;
+        box-sizing:border-box !important;
+        border:1px solid rgba(95,72,43,.22) !important;
+        border-radius:999px !important;
+        background:rgba(255,250,239,.97) !important;
+        box-shadow:0 3px 16px rgba(48,35,20,.2) !important;
+      }
+
+      #xj-reader-toolbar button {
+        appearance:none !important;
+        -webkit-appearance:none !important;
+        display:inline-flex !important;
+        align-items:center !important;
+        justify-content:center !important;
+        box-sizing:border-box !important;
+        height:44px !important;
+        min-width:48px !important;
+        padding:0 14px !important;
+        margin:0 !important;
+        border:0 !important;
+        border-radius:999px !important;
+        background:#d9c7a8 !important;
+        color:#493824 !important;
+        font-family:-apple-system,sans-serif !important;
+        font-size:16px !important;
+        font-weight:600 !important;
+        line-height:1 !important;
+        white-space:nowrap !important;
+      }
+
+      #xj-reader-toolbar #xj-next {
+        width:124px !important;
+        min-width:124px !important;
+        background:#8b6338 !important;
+        color:#fffaf0 !important;
+      }
+
+      #xj-reader-toolbar button:disabled {
+        opacity:.5 !important;
+      }
+    `;
+
+    document.head.appendChild(css);
+
+    const root = document.createElement('main');
+    root.id = ROOT_ID;
+
+    const article = document.createElement('article');
+    article.id = 'xj-reader-article';
+    article.appendChild(makeParagraphs(lines));
+
+    const toolbar = document.createElement('div');
+    toolbar.id = 'xj-reader-toolbar';
+
+    const minus = document.createElement('button');
+    minus.type = 'button';
+    minus.textContent = 'A−';
+
+    const plus = document.createElement('button');
+    plus.type = 'button';
+    plus.textContent = 'A+';
+
+    const next = document.createElement('button');
+    next.type = 'button';
+    next.id = 'xj-next';
+
+    let fontSize = 20;
+    let nextInfo = findNext(document);
+    let busy = false;
+
+    function updateFont() {
+      article.style.setProperty(
+        '--xj-font-size',
+        fontSize + 'px'
+      );
+
+      article.style.fontSize = fontSize + 'px';
+    }
+
+    minus.addEventListener('click', () => {
+      fontSize = Math.max(16, fontSize - 1);
+      updateFont();
+    });
+
+    plus.addEventListener('click', () => {
+      fontSize = Math.min(30, fontSize + 1);
+      updateFont();
+    });
+
+    function updateNextButton() {
+      next.textContent = nextInfo
+        ? (
+            nextInfo.label.includes('下一页')
+              ? '下一页 →'
+              : nextInfo.label.includes('下一节')
+                ? '下一节 →'
+                : '下一章 →'
+          )
+        : '没有下一页';
+
+      next.disabled = !nextInfo || busy;
+    }
+
+    async function goNext() {
+      if (!nextInfo || busy) return;
+
+      busy = true;
+      updateNextButton();
+      next.textContent = '加载中…';
+
+      try {
+        const target = new URL(
+          nextInfo.url,
+          location.href
+        );
+
+        if (target.origin !== location.origin) {
+          throw new Error('跨域链接');
+        }
+
+        const response = await fetch(target.href, {
+          credentials: 'same-origin',
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest'
+          }
+        });
+
+        if (!response.ok) {
+          throw new Error('HTTP ' + response.status);
+        }
+
+        const html = await response.text();
+
+        const doc = new DOMParser().parseFromString(
+          html,
+          'text/html'
+        );
+
+        const newLines = extractLines(doc);
+
+        if (!newLines.length) {
+          throw new Error('未识别到下一页正文');
+        }
+
+        // 保持当前阅读界面，只替换正文
+        article.replaceChildren(
+          makeParagraphs(newLines)
+        );
+
+        nextInfo = findNext(doc);
+
+        document.title = doc.title || document.title;
+
+        history.pushState(
+          { xjReader: true },
+          '',
+          target.href
+        );
+
+        window.scrollTo({
+          top: 0,
+          behavior: 'instant'
+        });
+
+        updateFont();
+
+      } catch (err) {
+        alert(
+          '下一页加载失败：' +
+          err.message +
+          '。将改用网站原始链接打开。'
+        );
+
+        location.href = nextInfo.url;
+
+      } finally {
+        busy = false;
+        updateNextButton();
+      }
+    }
+
+    next.addEventListener('click', goNext);
+
+    toolbar.append(minus, plus, next);
+    root.append(article, toolbar);
+
+    // 阅读器独占页面
+    document.body.replaceChildren(root);
+
+    document.documentElement.classList.remove(
+      'xj-reader-loading'
+    );
+
     updateFont();
-  });
+    updateNextButton();
 
-  plus.addEventListener('click', () => {
-    fontSize = Math.min(30, fontSize + 1);
-    updateFont();
-  });
+    // 浏览器后退时重新载入对应章节
+    window.addEventListener('popstate', () => {
+      location.reload();
+    });
 
-  function updateNext() {
-    const link = findNextLink();
-    const label = link
-      ? cleanText(link.innerText || link.textContent).replace(/\s/g, '')
-      : '';
-
-    next.textContent = label.includes('下一页')
-      ? '下一页 →'
-      : label.includes('下一节')
-        ? '下一节 →'
-        : '下一章 →';
-
-    next.disabled = !link;
+    return true;
   }
 
-  next.addEventListener('click', () => {
-    const link = findNextLink();
-    if (link) location.href = link.href;
-    else alert('没有找到下一页或下一章链接。');
-  });
+  let attempts = 0;
 
-  toolbar.append(minus, plus, next);
-  root.append(article, toolbar);
+  const timer = setInterval(() => {
+    attempts++;
 
-  // 隐藏原网页，只显示提取后的纯正文
-  document.body.appendChild(root);
-  [...document.body.children].forEach(el => {
-    if (el !== root && el !== css) {
-      el.style.setProperty('display', 'none', 'important');
+    if (init() || attempts >= 40) {
+      clearInterval(timer);
+
+      if (attempts >= 40) {
+        document.documentElement.classList.remove(
+          'xj-reader-loading'
+        );
+      }
     }
-  });
+  }, 100);
 
-  updateFont();
-  updateNext();
 })();
